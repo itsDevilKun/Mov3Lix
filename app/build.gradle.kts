@@ -8,7 +8,7 @@ plugins {
 
 android {
     namespace = "com.mov3lix.app"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.mov3lix.app"
