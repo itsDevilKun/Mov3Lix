@@ -276,7 +276,7 @@ class CloudStreamProviderAdapter(
         }
         return CatalogItem(
             id = this.url,
-            providerId = id,
+            providerId = this@CloudStreamProviderAdapter.id,
             title = this.name,
             posterUrl = this.posterUrl,
             type = (this.type ?: TvType.Movie).toMov3LixType(),

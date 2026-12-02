@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.actions
 
 import android.content.Context
+import com.lagradost.cloudstream3.Prerelease
 import com.lagradost.cloudstream3.utils.Coroutines.atomicListOf
 
 abstract class VideoClickAction {
@@ -18,5 +19,6 @@ abstract class VideoClickAction {
 }
 
 object VideoClickActionHolder {
+    @OptIn(Prerelease::class)
     val allVideoClickActions = atomicListOf<VideoClickAction>()
 }
