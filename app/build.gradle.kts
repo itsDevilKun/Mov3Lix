@@ -79,6 +79,8 @@ dependencies {
 
     // CloudStream 3 runtime library (MainAPI, ExtractorApi, NiceHttp, built-in extractors)
     implementation("com.github.recloudstream.cloudstream:library-android:v4.8.0")
+    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.13.1")
+    implementation("com.github.Blatzar:NiceHttp:0.4.18")
 
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)

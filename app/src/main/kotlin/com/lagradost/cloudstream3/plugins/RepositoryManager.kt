@@ -45,10 +45,15 @@ object RepositoryManager {
             fixedUrl.matches("^[a-zA-Z0-9!_-]+$".toRegex()) -> {
                 safeAsync {
                     val response = app.get("https://cutt.ly/$fixedUrl", allowRedirects = false)
-                    val location = response.headers["Location"] ?: return@safeAsync null
-                    if (location.startsWith("https://cutt.ly/404")) return@safeAsync null
-                    if (location.removeSuffix("/") == "https://cutt.ly") return@safeAsync null
-                    location
+                    val location = response.headers["Location"]
+                    if (location == null ||
+                        location.startsWith("https://cutt.ly/404") ||
+                        location.removeSuffix("/") == "https://cutt.ly"
+                    ) {
+                        null
+                    } else {
+                        location
+                    }
                 }
             }
             else -> null
