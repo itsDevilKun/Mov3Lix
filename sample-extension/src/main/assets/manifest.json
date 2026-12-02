@@ -1,0 +1,13 @@
+{
+  "id": "open-cinema-ext",
+  "name": "Open Cinema (CC & Blender)",
+  "version": "1.0.0",
+  "versionCode": 1,
+  "description": "Creative Commons open-source films and multi-episode animation showcases from the Blender Foundation.",
+  "author": "Mov3Lix Team",
+  "pluginClass": "com.mov3lix.ext.opencinema.OpenCinemaPlugin",
+  "packageName": "com.mov3lix.ext.opencinema",
+  "language": "en",
+  "nsfw": false,
+  "types": ["MOVIE", "SERIES", "DOCUMENTARY"]
+}
