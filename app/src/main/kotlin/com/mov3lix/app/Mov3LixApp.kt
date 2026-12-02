@@ -1,10 +1,12 @@
 package com.mov3lix.app
 
 import android.app.Application
+import com.lagradost.api.setContext
 import com.mov3lix.app.data.extensions.ExtensionManager
 import com.mov3lix.app.data.local.AppDatabase
 import com.mov3lix.app.data.network.OkHttpHelper
 import com.mov3lix.sdk.VideoSource
+import java.lang.ref.WeakReference
 
 class AppContainer(app: Application) {
     val database: AppDatabase = AppDatabase.getInstance(app)
@@ -42,6 +44,7 @@ class Mov3LixApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        setContext(WeakReference(this))
         container = AppContainer(this)
         container.extensionManager.initialize()
     }

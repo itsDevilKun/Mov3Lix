@@ -12,7 +12,7 @@ import androidx.room.RoomDatabase
         InstalledExtensionEntity::class,
         ExtensionRepoEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {

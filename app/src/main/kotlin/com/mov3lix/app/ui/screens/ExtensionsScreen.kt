@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mov3lix.app.AppContainer
 import com.mov3lix.app.ui.components.EmptyStateView
+import com.mov3lix.sdk.PluginFormat
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -143,6 +144,7 @@ fun ExtensionsScreen(
                                 filePicker.launch(
                                     arrayOf(
                                         "application/vnd.android.package-archive",
+                                        "application/zip",
                                         "application/octet-stream",
                                         "*/*"
                                     )
@@ -152,7 +154,7 @@ fun ExtensionsScreen(
                         ) {
                             Icon(Icons.Rounded.FolderOpen, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Install Local Plugin (.apk / .m3x / .jar)")
+                            Text("Install Local Plugin (.cs3 / .apk / .m3x)")
                         }
                     }
 
@@ -216,7 +218,13 @@ fun ExtensionsScreen(
                                         AssistChip(
                                             onClick = {},
                                             label = {
-                                                Text(if (ext.isBuiltIn) "Built-in Starter" else "Dynamic APK")
+                                                Text(
+                                                    when {
+                                                        ext.isBuiltIn -> "Built-in Starter"
+                                                        ext.pluginFormat == PluginFormat.CLOUDSTREAM_CS3.name -> "CloudStream (.cs3)"
+                                                        else -> "Dynamic APK"
+                                                    }
+                                                )
                                             }
                                         )
                                         IconButton(
@@ -314,8 +322,15 @@ fun ExtensionsScreen(
                                                 text = remote.name,
                                                 style = MaterialTheme.typography.titleMedium
                                             )
+                                            val statusTag = when (remote.status) {
+                                                0 -> " • Down"
+                                                2 -> " • Slow"
+                                                3 -> " • Beta"
+                                                else -> ""
+                                            }
+                                            val formatTag = if (remote.format == PluginFormat.CLOUDSTREAM_CS3) "CS3" else "APK"
                                             Text(
-                                                text = "v${remote.version} • ${remote.author} • ${remote.language.uppercase()}",
+                                                text = "${remote.version} • $formatTag • ${remote.author} • ${remote.language.uppercase()}$statusTag",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
@@ -365,7 +380,7 @@ fun ExtensionsScreen(
             text = {
                 Column {
                     Text(
-                        text = "Enter the URL to a Mov3Lix repository index JSON file.",
+                        text = "Enter a CloudStream 3 repo.json URL or a Mov3Lix repository index JSON URL.",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Spacer(modifier = Modifier.height(10.dp))
@@ -373,7 +388,7 @@ fun ExtensionsScreen(
                         value = repoUrlInput,
                         onValueChange = { repoUrlInput = it },
                         label = { Text("Repository JSON URL") },
-                        placeholder = { Text("https://example.com/mov3lix-repo.json") },
+                        placeholder = { Text("https://example.com/repo.json") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )

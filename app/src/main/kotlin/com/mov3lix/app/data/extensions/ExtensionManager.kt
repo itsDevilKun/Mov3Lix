@@ -7,11 +7,16 @@ import com.mov3lix.app.data.local.ExtensionRepoEntity
 import com.mov3lix.app.data.local.InstalledExtensionEntity
 import com.mov3lix.app.data.network.OkHttpHelper
 import com.mov3lix.sdk.ExtensionRepositoryIndex
+import com.mov3lix.sdk.MediaType
 import com.mov3lix.sdk.Mov3LixProvider
+import com.mov3lix.sdk.PluginFormat
 import com.mov3lix.sdk.RemotePluginEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -20,7 +25,10 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import java.io.File
+import java.net.URI
+import java.security.MessageDigest
 
 class ExtensionManager(
     private val context: Context,
@@ -61,6 +69,11 @@ class ExtensionManager(
         scope.launch {
             seedBuiltInStarterIfNeeded()
             reloadAllEnabledExtensions()
+            // Sync saved repositories in background so available updates/plugins populate
+            val savedRepos = dao.getAllRepos()
+            savedRepos.forEach { repo ->
+                runCatching { fetchAndStoreRepo(repo.url) }
+            }
         }
     }
 
@@ -84,6 +97,7 @@ class ExtensionManager(
                     language = "en",
                     localPath = "builtin://open-cinema",
                     sourceRepoUrl = null,
+                    pluginFormat = PluginFormat.MOV3LIX.name,
                     isBuiltIn = true,
                     enabled = true
                 )
@@ -93,7 +107,7 @@ class ExtensionManager(
     }
 
     suspend fun reloadAllEnabledExtensions() = withContext(Dispatchers.IO) {
-        loadedPlugins.values.forEach { runCatching { it.plugin.unload() } }
+        loadedPlugins.values.forEach { it.onUnload() }
         loadedPlugins.clear()
 
         val all = dao.getAllInstalled()
@@ -104,7 +118,9 @@ class ExtensionManager(
                 loadedPlugins[ext.id] = loaded
             } else {
                 val file = File(ext.localPath)
-                loader.loadFromFile(ext.id, file, ext.pluginClass)
+                val format = runCatching { PluginFormat.valueOf(ext.pluginFormat) }
+                    .getOrDefault(PluginFormat.MOV3LIX)
+                loader.loadFromFile(ext.id, file, ext.pluginClass, format)
                     .onSuccess { loaded ->
                         loadedPlugins[ext.id] = loaded
                     }
@@ -132,7 +148,8 @@ class ExtensionManager(
             val entity = dao.getInstalledById(id)
             dao.deleteExtension(id)
             if (entity != null && !entity.isBuiltIn) {
-                val extDir = File(context.filesDir, "extensions/$id")
+                val folderName = sanitizeId(id)
+                val extDir = File(context.filesDir, "extensions/$folderName")
                 extDir.walkBottomUp().forEach { f ->
                     f.setWritable(true)
                     f.delete()
@@ -147,45 +164,80 @@ class ExtensionManager(
         scope.launch {
             _isBusy.value = true
             try {
-                val tempFile = File(context.cacheDir, "pending_plugin_${System.currentTimeMillis()}.apk")
+                val tempFile = File(context.cacheDir, "pending_plugin_${System.currentTimeMillis()}.zip")
                 context.contentResolver.openInputStream(uri)?.use { input ->
                     tempFile.outputStream().use { output ->
                         input.copyTo(output)
                     }
                 } ?: error("Cannot read selected file")
 
-                val manifest = loader.readManifestFromArchive(tempFile)
-                    ?: error("Archive is missing assets/manifest.json (not a valid Mov3Lix plugin)")
+                val detected = loader.inspectArchive(tempFile)
+                    ?: error("Archive missing manifest.json (not a valid Mov3Lix or CloudStream .cs3 plugin)")
 
-                val destDir = File(context.filesDir, "extensions/${manifest.id}").apply { mkdirs() }
-                val destFile = File(destDir, "plugin.apk")
-                if (destFile.exists()) {
-                    destFile.setWritable(true)
-                    destFile.delete()
+                when (detected) {
+                    is DetectedPluginArchive.Mov3LixArchive -> {
+                        val manifest = detected.manifest
+                        val destDir = File(context.filesDir, "extensions/${sanitizeId(manifest.id)}")
+                            .apply { mkdirs() }
+                        val destFile = File(destDir, "plugin.apk")
+                        replaceReadOnlyFile(tempFile, destFile)
+
+                        dao.upsertExtension(
+                            InstalledExtensionEntity(
+                                id = manifest.id,
+                                name = manifest.name,
+                                version = manifest.version,
+                                versionCode = manifest.versionCode,
+                                description = manifest.description,
+                                author = manifest.author,
+                                iconUrl = manifest.iconUrl,
+                                pluginClass = manifest.pluginClass,
+                                language = manifest.language,
+                                localPath = destFile.absolutePath,
+                                sourceRepoUrl = null,
+                                pluginFormat = PluginFormat.MOV3LIX.name,
+                                isBuiltIn = false,
+                                enabled = true
+                            )
+                        )
+                        reloadAllEnabledExtensions()
+                        _statusMessage.value = "Installed ${manifest.name} v${manifest.version}"
+                    }
+
+                    is DetectedPluginArchive.CloudStreamArchive -> {
+                        val manifest = detected.manifest
+                        val pluginClass = manifest.pluginClassName
+                            ?.takeIf { it.isNotBlank() }
+                            ?: error("CloudStream manifest.json missing pluginClassName")
+                        val displayName = manifest.name?.takeIf { it.isNotBlank() } ?: pluginClass.substringAfterLast('.')
+                        val pluginId = "cs3_local_${sanitizeId(displayName)}"
+                        val destDir = File(context.filesDir, "extensions/$pluginId")
+                            .apply { mkdirs() }
+                        val destFile = File(destDir, "plugin.cs3")
+                        replaceReadOnlyFile(tempFile, destFile)
+
+                        dao.upsertExtension(
+                            InstalledExtensionEntity(
+                                id = pluginId,
+                                name = displayName,
+                                version = "v${manifest.version ?: 1}",
+                                versionCode = manifest.version ?: 1,
+                                description = "Sideloaded CloudStream 3 plugin",
+                                author = "CloudStream",
+                                iconUrl = null,
+                                pluginClass = pluginClass,
+                                language = "en",
+                                localPath = destFile.absolutePath,
+                                sourceRepoUrl = null,
+                                pluginFormat = PluginFormat.CLOUDSTREAM_CS3.name,
+                                isBuiltIn = false,
+                                enabled = true
+                            )
+                        )
+                        reloadAllEnabledExtensions()
+                        _statusMessage.value = "Installed CloudStream plugin: $displayName"
+                    }
                 }
-                tempFile.copyTo(destFile, overwrite = true)
-                tempFile.delete()
-                destFile.setReadOnly()
-
-                dao.upsertExtension(
-                    InstalledExtensionEntity(
-                        id = manifest.id,
-                        name = manifest.name,
-                        version = manifest.version,
-                        versionCode = manifest.versionCode,
-                        description = manifest.description,
-                        author = manifest.author,
-                        iconUrl = manifest.iconUrl,
-                        pluginClass = manifest.pluginClass,
-                        language = manifest.language,
-                        localPath = destFile.absolutePath,
-                        sourceRepoUrl = null,
-                        isBuiltIn = false,
-                        enabled = true
-                    )
-                )
-                reloadAllEnabledExtensions()
-                _statusMessage.value = "Installed ${manifest.name} v${manifest.version}"
             } catch (e: Exception) {
                 _statusMessage.value = "Sideload failed: ${e.message}"
             } finally {
@@ -200,8 +252,8 @@ class ExtensionManager(
         scope.launch {
             _isBusy.value = true
             try {
-                fetchAndStoreRepo(url)
-                _statusMessage.value = "Repository added"
+                val repoName = fetchAndStoreRepo(url)
+                _statusMessage.value = "Added repository: $repoName"
             } catch (e: Exception) {
                 _statusMessage.value = "Failed to add repository: ${e.message}"
             } finally {
@@ -238,12 +290,29 @@ class ExtensionManager(
         scope.launch {
             _isBusy.value = true
             try {
-                val destDir = File(context.filesDir, "extensions/${entry.id}").apply { mkdirs() }
-                val destFile = File(destDir, "plugin.apk")
+                val folderName = sanitizeId(entry.id)
+                val ext = if (entry.format == PluginFormat.CLOUDSTREAM_CS3) "plugin.cs3" else "plugin.apk"
+                val destDir = File(context.filesDir, "extensions/$folderName").apply { mkdirs() }
+                val destFile = File(destDir, ext)
                 httpHelper.downloadFile(entry.downloadUrl, destFile).getOrThrow()
 
-                val embedded = loader.readManifestFromArchive(destFile)
-                val pluginClass = embedded?.pluginClass ?: entry.pluginClass
+                if (!entry.fileHash.isNullOrBlank()) {
+                    val actualHash = sha256Hex(destFile)
+                    if (!actualHash.equals(entry.fileHash, ignoreCase = true)) {
+                        destFile.setWritable(true)
+                        destFile.delete()
+                        error("Checksum mismatch for ${entry.name}")
+                    }
+                }
+
+                val detected = loader.inspectArchive(destFile)
+                val resolvedClass = when (detected) {
+                    is DetectedPluginArchive.CloudStreamArchive ->
+                        detected.manifest.pluginClassName ?: entry.pluginClass
+                    is DetectedPluginArchive.Mov3LixArchive ->
+                        detected.manifest.pluginClass
+                    null -> entry.pluginClass
+                }
                 destFile.setReadOnly()
 
                 dao.upsertExtension(
@@ -255,16 +324,17 @@ class ExtensionManager(
                         description = entry.description,
                         author = entry.author,
                         iconUrl = entry.iconUrl,
-                        pluginClass = pluginClass,
+                        pluginClass = resolvedClass,
                         language = entry.language,
                         localPath = destFile.absolutePath,
                         sourceRepoUrl = repoUrl,
+                        pluginFormat = entry.format.name,
                         isBuiltIn = false,
                         enabled = true
                     )
                 )
                 reloadAllEnabledExtensions()
-                _statusMessage.value = "Installed ${entry.name} v${entry.version}"
+                _statusMessage.value = "Installed ${entry.name} (${entry.version})"
             } catch (e: Exception) {
                 _statusMessage.value = "Install failed: ${e.message}"
             } finally {
@@ -273,22 +343,125 @@ class ExtensionManager(
         }
     }
 
-    private suspend fun fetchAndStoreRepo(url: String) {
+    private suspend fun fetchAndStoreRepo(url: String): String {
         val response = httpHelper.get(url)
         if (!response.isSuccessful) {
             error("HTTP ${response.statusCode} fetching $url")
         }
-        val index = json.decodeFromString<ExtensionRepositoryIndex>(response.body)
-        dao.upsertRepo(
-            ExtensionRepoEntity(
-                url = url,
-                name = index.name,
-                description = index.description,
-                lastSyncedAt = System.currentTimeMillis()
+        val body = response.body
+        val rootObj = json.parseToJsonElement(body).jsonObject
+
+        return if ("pluginLists" in rootObj) {
+            // CloudStream 3 repo.json format
+            val csRepo = json.decodeFromString<CloudStreamRepoIndex>(body)
+            val plugins = coroutineScope {
+                csRepo.pluginLists.map { listUrl ->
+                    async {
+                        val resolvedUrl = resolveUrl(url, listUrl)
+                        runCatching {
+                            val listResp = httpHelper.get(resolvedUrl)
+                            if (!listResp.isSuccessful) return@runCatching emptyList()
+                            json.decodeFromString<List<CloudStreamSitePlugin>>(listResp.body)
+                                .filter { it.url.isNotBlank() }
+                                .map { site -> site.toRemotePluginEntry() }
+                        }.getOrDefault(emptyList())
+                    }
+                }.awaitAll().flatten().distinctBy { it.id }
+            }
+
+            dao.upsertRepo(
+                ExtensionRepoEntity(
+                    url = url,
+                    name = csRepo.name,
+                    description = csRepo.description.orEmpty(),
+                    lastSyncedAt = System.currentTimeMillis()
+                )
             )
+            val map = _availableRemotePlugins.value.toMutableMap()
+            map[url] = plugins
+            _availableRemotePlugins.value = map
+            csRepo.name
+        } else {
+            // Mov3Lix native repo index format
+            val index = json.decodeFromString<ExtensionRepositoryIndex>(body)
+            dao.upsertRepo(
+                ExtensionRepoEntity(
+                    url = url,
+                    name = index.name,
+                    description = index.description,
+                    lastSyncedAt = System.currentTimeMillis()
+                )
+            )
+            val map = _availableRemotePlugins.value.toMutableMap()
+            map[url] = index.plugins
+            _availableRemotePlugins.value = map
+            index.name
+        }
+    }
+
+    private fun CloudStreamSitePlugin.toRemotePluginEntry(): RemotePluginEntry {
+        val mappedTypes = tvTypes.orEmpty().mapNotNull { raw ->
+            when (raw.lowercase()) {
+                "movie", "animemovie" -> MediaType.MOVIE
+                "tvseries", "asiandrama", "cartoon", "ova" -> MediaType.SERIES
+                "anime" -> MediaType.ANIME
+                "documentary" -> MediaType.DOCUMENTARY
+                "live" -> MediaType.LIVE
+                else -> null
+            }
+        }.ifEmpty { listOf(MediaType.MOVIE, MediaType.SERIES) }
+
+        return RemotePluginEntry(
+            id = "cs3_${internalName}",
+            name = name,
+            version = "v$version",
+            versionCode = version,
+            description = description.orEmpty(),
+            author = authors.joinToString(", ").ifBlank { "CloudStream" },
+            iconUrl = iconUrl,
+            downloadUrl = url,
+            pluginClass = "",
+            language = language ?: "en",
+            nsfw = tvTypes.orEmpty().any { it.equals("NSFW", ignoreCase = true) },
+            types = mappedTypes,
+            fileSizeBytes = fileSize,
+            fileHash = fileHash,
+            status = status,
+            format = PluginFormat.CLOUDSTREAM_CS3
         )
-        val map = _availableRemotePlugins.value.toMutableMap()
-        map[url] = index.plugins
-        _availableRemotePlugins.value = map
+    }
+
+    private fun resolveUrl(base: String, target: String): String {
+        return runCatching {
+            URI(base).resolve(target).toString()
+        }.getOrDefault(target)
+    }
+
+    private fun sanitizeId(raw: String): String {
+        val clean = raw.replace(Regex("[^A-Za-z0-9._-]"), "_").take(48)
+        return "${clean}_${raw.hashCode()}"
+    }
+
+    private fun replaceReadOnlyFile(sourceTemp: File, dest: File) {
+        if (dest.exists()) {
+            dest.setWritable(true)
+            dest.delete()
+        }
+        sourceTemp.copyTo(dest, overwrite = true)
+        sourceTemp.delete()
+        dest.setReadOnly()
+    }
+
+    private fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(8192)
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 }

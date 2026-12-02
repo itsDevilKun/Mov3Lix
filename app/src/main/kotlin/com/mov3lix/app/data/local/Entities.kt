@@ -48,6 +48,7 @@ data class InstalledExtensionEntity(
     val language: String,
     val localPath: String,
     val sourceRepoUrl: String?,
+    val pluginFormat: String = "MOV3LIX",
     val isBuiltIn: Boolean = false,
     val enabled: Boolean = true,
     val installedAt: Long = System.currentTimeMillis()

@@ -109,6 +109,12 @@ data class PluginManifest(
 )
 
 @Serializable
+enum class PluginFormat {
+    MOV3LIX,
+    CLOUDSTREAM_CS3
+}
+
+@Serializable
 data class RemotePluginEntry(
     val id: String,
     val name: String,
@@ -122,7 +128,10 @@ data class RemotePluginEntry(
     val language: String = "en",
     val nsfw: Boolean = false,
     val types: List<MediaType> = listOf(MediaType.MOVIE, MediaType.SERIES),
-    val fileSizeBytes: Long? = null
+    val fileSizeBytes: Long? = null,
+    val fileHash: String? = null,
+    val status: Int = 1,
+    val format: PluginFormat = PluginFormat.MOV3LIX
 )
 
 @Serializable

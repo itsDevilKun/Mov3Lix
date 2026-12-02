@@ -1,5 +1,8 @@
 package com.mov3lix.app
 
+import com.mov3lix.app.data.extensions.CloudStreamPluginManifest
+import com.mov3lix.app.data.extensions.CloudStreamRepoIndex
+import com.mov3lix.app.data.extensions.CloudStreamSitePlugin
 import com.mov3lix.sdk.ExtensionRepositoryIndex
 import com.mov3lix.sdk.MediaType
 import com.mov3lix.sdk.PluginManifest
@@ -62,5 +65,52 @@ class ExtensionModelsTest {
         assertEquals("Community Repo", index.name)
         assertEquals(1, index.plugins.size)
         assertEquals("https://example.com/sample-ext.apk", index.plugins.first().downloadUrl)
+    }
+
+    @Test
+    fun `parses cloudstream repo and plugins json cleanly`() {
+        val repoRaw = """
+            {
+              "name": "CloudStream Sample Repo",
+              "description": "Example CS3 repo",
+              "manifestVersion": 1,
+              "pluginLists": ["https://example.com/plugins.json"]
+            }
+        """.trimIndent()
+        val repo = json.decodeFromString<CloudStreamRepoIndex>(repoRaw)
+        assertEquals("CloudStream Sample Repo", repo.name)
+        assertEquals(1, repo.pluginLists.size)
+
+        val pluginsRaw = """
+            [
+              {
+                "url": "https://example.com/Provider.cs3",
+                "status": 1,
+                "version": 5,
+                "apiVersion": 1,
+                "name": "SampleCS3",
+                "internalName": "SampleCS3",
+                "authors": ["Dev"],
+                "tvTypes": ["Movie", "TvSeries"],
+                "language": "en"
+              }
+            ]
+        """.trimIndent()
+        val plugins = json.decodeFromString<List<CloudStreamSitePlugin>>(pluginsRaw)
+        assertEquals(1, plugins.size)
+        assertEquals("SampleCS3", plugins.first().internalName)
+        assertEquals(5, plugins.first().version)
+
+        val csManifestRaw = """
+            {
+              "name": "SampleCS3",
+              "pluginClassName": "com.example.SampleCS3Plugin",
+              "requiresResources": false,
+              "version": 5
+            }
+        """.trimIndent()
+        val csManifest = json.decodeFromString<CloudStreamPluginManifest>(csManifestRaw)
+        assertEquals("com.example.SampleCS3Plugin", csManifest.pluginClassName)
+        assertEquals(5, csManifest.version)
     }
 }
