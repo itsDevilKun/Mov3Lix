@@ -2,6 +2,9 @@ package com.mov3lix.app.data.extensions
 
 import android.content.Context
 import android.net.Uri
+import com.lagradost.cloudstream3.plugins.Repository
+import com.lagradost.cloudstream3.plugins.RepositoryManager
+import com.lagradost.cloudstream3.ui.settings.extensions.RepositoryData
 import com.mov3lix.app.data.local.ExtensionDao
 import com.mov3lix.app.data.local.ExtensionRepoEntity
 import com.mov3lix.app.data.local.InstalledExtensionEntity
@@ -22,7 +25,11 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -65,15 +72,57 @@ class ExtensionManager(
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
+    private val repoSyncSemaphore = Semaphore(5)
+
+    init {
+        RepositoryManager.hostBridge = object : RepositoryManager.HostBridge {
+            override fun getRepositories(): Array<RepositoryData> {
+                val list = runBlocking(Dispatchers.IO) { dao.getAllRepos() }
+                return list.map { repo ->
+                    RepositoryData(name = repo.name, url = repo.url)
+                }.toTypedArray()
+            }
+
+            override suspend fun addRepository(repository: RepositoryData, parsedRepo: Repository?) {
+                val resolvedName = repository.name.takeIf { it.isNotBlank() && it != "No name" }
+                    ?: parsedRepo?.name?.takeIf { it.isNotBlank() }
+                    ?: repository.url
+                dao.upsertRepo(
+                    ExtensionRepoEntity(
+                        url = repository.url,
+                        name = resolvedName,
+                        description = parsedRepo?.description.orEmpty(),
+                        lastSyncedAt = System.currentTimeMillis()
+                    )
+                )
+                scope.launch {
+                    repoSyncSemaphore.withPermit {
+                        if (parsedRepo != null && parsedRepo.pluginLists.isNotEmpty()) {
+                            runCatching {
+                                fetchCloudStreamPluginLists(repository.url, parsedRepo.pluginLists)
+                            }
+                        } else {
+                            runCatching { fetchAndStoreRepo(repository.url) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun initialize() {
         scope.launch {
             seedBuiltInStarterIfNeeded()
             reloadAllEnabledExtensions()
-            // Sync saved repositories in background so available updates/plugins populate
+            // Sync saved repositories in background with bounded concurrency
             val savedRepos = dao.getAllRepos()
-            savedRepos.forEach { repo ->
-                runCatching { fetchAndStoreRepo(repo.url) }
-            }
+            savedRepos.map { repo ->
+                async {
+                    repoSyncSemaphore.withPermit {
+                        runCatching { fetchAndStoreRepo(repo.url) }
+                    }
+                }
+            }.awaitAll()
         }
     }
 
@@ -247,12 +296,13 @@ class ExtensionManager(
     }
 
     fun addRepository(rawUrl: String) {
-        val url = rawUrl.trim()
-        if (url.isEmpty()) return
+        val input = rawUrl.trim()
+        if (input.isEmpty()) return
         scope.launch {
             _isBusy.value = true
             try {
-                val repoName = fetchAndStoreRepo(url)
+                val resolvedUrl = RepositoryManager.parseRepoUrl(input) ?: input
+                val repoName = fetchAndStoreRepo(resolvedUrl)
                 _statusMessage.value = "Added repository: $repoName"
             } catch (e: Exception) {
                 _statusMessage.value = "Failed to add repository: ${e.message}"
@@ -262,14 +312,26 @@ class ExtensionManager(
         }
     }
 
+    fun syncRepository(url: String) {
+        scope.launch {
+            repoSyncSemaphore.withPermit {
+                runCatching { fetchAndStoreRepo(url) }
+            }
+        }
+    }
+
     fun refreshAllRepositories() {
         scope.launch {
             _isBusy.value = true
             try {
                 val repos = dao.getAllRepos()
-                repos.forEach { repo ->
-                    runCatching { fetchAndStoreRepo(repo.url) }
-                }
+                repos.map { repo ->
+                    async {
+                        repoSyncSemaphore.withPermit {
+                            runCatching { fetchAndStoreRepo(repo.url) }
+                        }
+                    }
+                }.awaitAll()
                 _statusMessage.value = "Refreshed ${repos.size} repository(s)"
             } finally {
                 _isBusy.value = false
@@ -280,9 +342,7 @@ class ExtensionManager(
     fun removeRepository(url: String) {
         scope.launch {
             dao.deleteRepo(url)
-            val updated = _availableRemotePlugins.value.toMutableMap()
-            updated.remove(url)
-            _availableRemotePlugins.value = updated
+            _availableRemotePlugins.update { it - url }
         }
     }
 
@@ -354,21 +414,6 @@ class ExtensionManager(
         return if ("pluginLists" in rootObj) {
             // CloudStream 3 repo.json format
             val csRepo = json.decodeFromString<CloudStreamRepoIndex>(body)
-            val plugins = coroutineScope {
-                csRepo.pluginLists.map { listUrl ->
-                    async {
-                        val resolvedUrl = resolveUrl(url, listUrl)
-                        runCatching {
-                            val listResp = httpHelper.get(resolvedUrl)
-                            if (!listResp.isSuccessful) return@runCatching emptyList()
-                            json.decodeFromString<List<CloudStreamSitePlugin>>(listResp.body)
-                                .filter { it.url.isNotBlank() }
-                                .map { site -> site.toRemotePluginEntry() }
-                        }.getOrDefault(emptyList())
-                    }
-                }.awaitAll().flatten().distinctBy { it.id }
-            }
-
             dao.upsertRepo(
                 ExtensionRepoEntity(
                     url = url,
@@ -377,9 +422,7 @@ class ExtensionManager(
                     lastSyncedAt = System.currentTimeMillis()
                 )
             )
-            val map = _availableRemotePlugins.value.toMutableMap()
-            map[url] = plugins
-            _availableRemotePlugins.value = map
+            fetchCloudStreamPluginLists(url, csRepo.pluginLists)
             csRepo.name
         } else {
             // Mov3Lix native repo index format
@@ -392,11 +435,27 @@ class ExtensionManager(
                     lastSyncedAt = System.currentTimeMillis()
                 )
             )
-            val map = _availableRemotePlugins.value.toMutableMap()
-            map[url] = index.plugins
-            _availableRemotePlugins.value = map
+            _availableRemotePlugins.update { it + (url to index.plugins) }
             index.name
         }
+    }
+
+    private suspend fun fetchCloudStreamPluginLists(repoUrl: String, pluginLists: List<String>) {
+        val plugins = coroutineScope {
+            pluginLists.map { listUrl ->
+                async {
+                    val resolvedUrl = resolveUrl(repoUrl, listUrl)
+                    runCatching {
+                        val listResp = httpHelper.get(resolvedUrl)
+                        if (!listResp.isSuccessful) return@runCatching emptyList()
+                        json.decodeFromString<List<CloudStreamSitePlugin>>(listResp.body)
+                            .filter { it.url.isNotBlank() }
+                            .map { site -> site.toRemotePluginEntry() }
+                    }.getOrDefault(emptyList())
+                }
+            }.awaitAll().flatten().distinctBy { it.id }
+        }
+        _availableRemotePlugins.update { it + (repoUrl to plugins) }
     }
 
     private fun CloudStreamSitePlugin.toRemotePluginEntry(): RemotePluginEntry {
