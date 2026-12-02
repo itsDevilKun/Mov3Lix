@@ -1,8 +1,13 @@
 package com.mov3lix.app.ui.screens
 
 import android.app.Activity
+import android.app.PictureInPictureParams
+import android.content.Context
 import android.content.pm.ActivityInfo
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
+import android.util.Rational
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.annotation.OptIn
@@ -11,7 +16,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,20 +30,28 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.BrightnessHigh
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Hd
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
@@ -49,16 +63,20 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,6 +106,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -95,25 +114,40 @@ fun PlayerScreen(
     container: AppContainer,
     onBack: () -> Unit
 ) {
-    val playback = container.pendingPlayback
-    if (playback == null || playback.sources.isEmpty()) {
+    val initialPlayback = container.pendingPlayback
+    if (initialPlayback == null || initialPlayback.sources.isEmpty()) {
         LaunchedEffect(Unit) { onBack() }
         return
     }
 
     val context = LocalContext.current
     val activity = context as? Activity
+    val scope = rememberCoroutineScope()
+    val settings by container.settingsRepository.settings.collectAsState()
+    val audioManager = remember {
+        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    }
 
-    var selectedSourceIndex by remember { mutableIntStateOf(playback.initialSourceIndex) }
+    var playback by remember { mutableStateOf(initialPlayback) }
+    var selectedSourceIndex by remember { mutableIntStateOf(initialPlayback.initialSourceIndex) }
     val currentSource = playback.sources.getOrElse(selectedSourceIndex) { playback.sources.first() }
 
     var showControls by remember { mutableStateOf(true) }
+    var isLocked by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
-    var currentPosMs by remember { mutableLongStateOf(playback.startPositionMs) }
+    var currentPosMs by remember { mutableLongStateOf(initialPlayback.startPositionMs) }
     var durationMs by remember { mutableLongStateOf(0L) }
-    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
-    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
+    var playbackSpeed by remember { mutableFloatStateOf(settings.defaultPlaybackSpeed) }
+    var resizeMode by remember {
+        mutableIntStateOf(
+            when (settings.defaultResizeMode) {
+                1 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                2 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+            }
+        )
+    }
     var isLandscapeLocked by remember { mutableStateOf(true) }
 
     var showSourceDialog by remember { mutableStateOf(false) }
@@ -121,6 +155,21 @@ fun PlayerScreen(
     var showQualityDialog by remember { mutableStateOf(false) }
     var showSubtitleDialog by remember { mutableStateOf(false) }
     var currentTracks by remember { mutableStateOf(Tracks.EMPTY) }
+
+    // Gesture HUD state
+    var playerWidthPx by remember { mutableIntStateOf(1) }
+    var playerHeightPx by remember { mutableIntStateOf(1) }
+    var gestureHudText by remember { mutableStateOf<String?>(null) }
+    var gestureHudIsBrightness by remember { mutableStateOf(false) }
+    var gestureHudTick by remember { mutableIntStateOf(0) }
+    var currentBrightness by remember {
+        mutableFloatStateOf(
+            activity?.window?.attributes?.screenBrightness?.takeIf { it in 0f..1f } ?: 0.5f
+        )
+    }
+
+    val hasNextEpisode = playback.episodeQueue.isNotEmpty() &&
+        playback.currentEpisodeIndex in 0 until (playback.episodeQueue.size - 1)
 
     val httpDataSourceFactory = remember {
         DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
@@ -132,6 +181,9 @@ fun PlayerScreen(
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(mediaSourceFactory)
             .build()
+            .apply {
+                playbackParameters = PlaybackParameters(settings.defaultPlaybackSpeed)
+            }
     }
 
     fun saveWatchProgress(pos: Long, dur: Long) {
@@ -193,6 +245,36 @@ fun PlayerScreen(
         exoPlayer.playWhenReady = true
     }
 
+    fun playNextEpisode() {
+        val nextIndex = playback.currentEpisodeIndex + 1
+        if (nextIndex !in playback.episodeQueue.indices) return
+        val nextEp = playback.episodeQueue[nextIndex]
+        val provider = container.extensionManager.getProvider(playback.providerId) ?: return
+        scope.launch {
+            isBuffering = true
+            runCatching { provider.getSources(playback.mediaId, nextEp.id) }
+                .onSuccess { newSources ->
+                    if (newSources.isNotEmpty()) {
+                        val updated = playback.copy(
+                            episodeId = nextEp.id,
+                            episodeTitle = nextEp.title,
+                            season = nextEp.season,
+                            episodeNumber = nextEp.episodeNumber,
+                            sources = newSources,
+                            initialSourceIndex = 0,
+                            startPositionMs = 0L,
+                            currentEpisodeIndex = nextIndex
+                        )
+                        playback = updated
+                        container.pendingPlayback = updated
+                        selectedSourceIndex = 0
+                        loadSource(newSources.first(), 0L)
+                    }
+                }
+            isBuffering = false
+        }
+    }
+
     // Immersive fullscreen & orientation handling
     DisposableEffect(isLandscapeLocked) {
         activity?.let { act ->
@@ -221,6 +303,12 @@ fun PlayerScreen(
                 if (exoPlayer.duration > 0L) {
                     durationMs = exoPlayer.duration
                 }
+                if (playbackState == Player.STATE_ENDED &&
+                    settings.autoPlayNextEpisode &&
+                    hasNextEpisode
+                ) {
+                    playNextEpisode()
+                }
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -236,6 +324,9 @@ fun PlayerScreen(
             exoPlayer.release()
             activity?.let { act ->
                 act.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                val lp = act.window.attributes
+                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                act.window.attributes = lp
                 WindowCompat.getInsetsController(act.window, act.window.decorView)
                     .show(WindowInsetsCompat.Type.systemBars())
                 act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -243,7 +334,6 @@ fun PlayerScreen(
         }
     }
 
-    // Periodic progress & auto-hide controls
     LaunchedEffect(exoPlayer) {
         var tickCount = 0
         while (true) {
@@ -266,15 +356,82 @@ fun PlayerScreen(
         }
     }
 
+    LaunchedEffect(gestureHudTick) {
+        if (gestureHudText != null) {
+            delay(1100L)
+            gestureHudText = null
+        }
+    }
+
+    val skipMs = settings.seekIncrementSeconds * 1000L
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) {
-                showControls = !showControls
+            .onSizeChanged { size ->
+                playerWidthPx = size.width.coerceAtLeast(1)
+                playerHeightPx = size.height.coerceAtLeast(1)
+            }
+            .pointerInput(isLocked, skipMs) {
+                detectTapGestures(
+                    onTap = {
+                        showControls = !showControls
+                    },
+                    onDoubleTap = { offset ->
+                        if (isLocked) return@detectTapGestures
+                        if (offset.x < playerWidthPx / 2f) {
+                            exoPlayer.seekTo((exoPlayer.currentPosition - skipMs).coerceAtLeast(0L))
+                            gestureHudIsBrightness = false
+                            gestureHudText = "-${settings.seekIncrementSeconds}s"
+                            gestureHudTick++
+                        } else {
+                            val target = exoPlayer.currentPosition + skipMs
+                            exoPlayer.seekTo(if (durationMs > 0L) target.coerceAtMost(durationMs) else target)
+                            gestureHudIsBrightness = false
+                            gestureHudText = "+${settings.seekIncrementSeconds}s"
+                            gestureHudTick++
+                        }
+                    }
+                )
+            }
+            .pointerInput(isLocked) {
+                var dragStartX = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { startOffset ->
+                        dragStartX = startOffset.x
+                    },
+                    onVerticalDrag = { _, dragAmount ->
+                        if (isLocked) return@detectVerticalDragGestures
+                        val deltaFraction = -dragAmount / playerHeightPx.toFloat()
+                        if (dragStartX < playerWidthPx / 2f) {
+                            // Brightness
+                            val next = (currentBrightness + deltaFraction).coerceIn(0.05f, 1.0f)
+                            currentBrightness = next
+                            activity?.let { act ->
+                                val lp = act.window.attributes
+                                lp.screenBrightness = next
+                                act.window.attributes = lp
+                            }
+                            gestureHudIsBrightness = true
+                            gestureHudText = "Brightness ${(next * 100).roundToInt()}%"
+                            gestureHudTick++
+                        } else {
+                            // Volume
+                            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                            val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                            val step = (deltaFraction * maxVol * 1.4f).roundToInt()
+                            if (step != 0) {
+                                val nextVol = (curVol + step).coerceIn(0, maxVol)
+                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
+                                val pct = ((nextVol.toFloat() / maxVol.toFloat()) * 100).roundToInt()
+                                gestureHudIsBrightness = false
+                                gestureHudText = "Volume $pct%"
+                                gestureHudTick++
+                            }
+                        }
+                    }
+                )
             }
     ) {
         AndroidView(
@@ -301,8 +458,54 @@ fun PlayerScreen(
             )
         }
 
+        // Gesture feedback pill (Brightness / Volume / Double-tap seek)
+        gestureHudText?.let { hud ->
+            Surface(
+                color = Color.Black.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 64.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    if (hud.startsWith("Brightness") || hud.startsWith("Volume")) {
+                        Icon(
+                            imageVector = if (gestureHudIsBrightness) {
+                                Icons.Rounded.BrightnessHigh
+                            } else {
+                                Icons.Rounded.VolumeUp
+                            },
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Text(text = hud, color = Color.White, style = MaterialTheme.typography.titleMedium)
+                }
+            }
+        }
+
         AnimatedVisibility(
-            visible = showControls,
+            visible = showControls && isLocked,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 32.dp)
+        ) {
+            FilledTonalButton(onClick = { isLocked = false }) {
+                Icon(Icons.Rounded.LockOpen, contentDescription = null)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Unlock Controls")
+            }
+        }
+
+        AnimatedVisibility(
+            visible = showControls && !isLocked,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -350,6 +553,24 @@ fun PlayerScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                    if (hasNextEpisode) {
+                        IconButton(onClick = { playNextEpisode() }) {
+                            Icon(Icons.Rounded.SkipNext, contentDescription = "Next Episode", tint = Color.White)
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity != null) {
+                        IconButton(
+                            onClick = {
+                                showControls = false
+                                val pipParams = PictureInPictureParams.Builder()
+                                    .setAspectRatio(Rational(16, 9))
+                                    .build()
+                                activity.enterPictureInPictureMode(pipParams)
+                            }
+                        ) {
+                            Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "PiP", tint = Color.White)
+                        }
+                    }
                     IconButton(onClick = { showSourceDialog = true }) {
                         Icon(Icons.Rounded.Settings, contentDescription = "Sources", tint = Color.White)
                     }
@@ -376,6 +597,9 @@ fun PlayerScreen(
                     IconButton(onClick = { isLandscapeLocked = !isLandscapeLocked }) {
                         Icon(Icons.Rounded.ScreenRotation, contentDescription = "Rotate", tint = Color.White)
                     }
+                    IconButton(onClick = { isLocked = true }) {
+                        Icon(Icons.Rounded.Lock, contentDescription = "Lock controls", tint = Color.White)
+                    }
                 }
 
                 // Center playback controls
@@ -386,13 +610,13 @@ fun PlayerScreen(
                 ) {
                     IconButton(
                         onClick = {
-                            exoPlayer.seekTo((exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L))
+                            exoPlayer.seekTo((exoPlayer.currentPosition - skipMs).coerceAtLeast(0L))
                         },
                         modifier = Modifier.size(56.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Replay10,
-                            contentDescription = "Rewind 10s",
+                            contentDescription = "Rewind",
                             tint = Color.White,
                             modifier = Modifier.size(36.dp)
                         )
@@ -420,14 +644,14 @@ fun PlayerScreen(
 
                     IconButton(
                         onClick = {
-                            val target = exoPlayer.currentPosition + 10_000L
+                            val target = exoPlayer.currentPosition + skipMs
                             exoPlayer.seekTo(if (durationMs > 0L) target.coerceAtMost(durationMs) else target)
                         },
                         modifier = Modifier.size(56.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Forward10,
-                            contentDescription = "Forward 10s",
+                            contentDescription = "Forward",
                             tint = Color.White,
                             modifier = Modifier.size(36.dp)
                         )

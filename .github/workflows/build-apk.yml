@@ -26,6 +26,12 @@ jobs:
         with:
           gradle-version: '8.13'
 
+      - name: Cache debug keystore for consistent APK updates
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: mov3lix-debug-keystore-v1
+
       - name: Run unit tests
         run: gradle testDebugUnitTest
 

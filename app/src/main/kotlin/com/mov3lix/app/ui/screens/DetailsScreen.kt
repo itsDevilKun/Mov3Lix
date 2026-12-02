@@ -1,5 +1,10 @@
 package com.mov3lix.app.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,8 +29,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -62,6 +71,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -89,6 +99,7 @@ fun DetailsScreen(
     onPlay: () -> Unit,
     onOpenDetails: (providerId: String, mediaId: String) -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val entityKey = "$providerId::$mediaId"
@@ -102,6 +113,7 @@ fun DetailsScreen(
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var selectedSeason by remember { mutableIntStateOf(1) }
+    var reverseEpisodes by remember { mutableStateOf(false) }
 
     var isFetchingSources by remember { mutableStateOf(false) }
     var sourceSheetSources by remember { mutableStateOf<List<VideoSource>?>(null) }
@@ -140,6 +152,8 @@ fun DetailsScreen(
         } else {
             0L
         }
+        val epQueue = currentDetails.episodes
+        val epIndex = if (episode != null) epQueue.indexOfFirst { it.id == episode.id } else -1
         container.pendingPlayback = PendingPlayback(
             providerId = providerId,
             mediaId = mediaId,
@@ -153,7 +167,9 @@ fun DetailsScreen(
             episodeNumber = episode?.episodeNumber,
             sources = sources,
             initialSourceIndex = sourceIndex,
-            startPositionMs = resumeMs
+            startPositionMs = resumeMs,
+            episodeQueue = epQueue,
+            currentEpisodeIndex = epIndex
         )
         sourceSheetSources = null
         onPlay()
@@ -204,6 +220,22 @@ fun DetailsScreen(
                         )
                     }
                 },
+                actions = {
+                    details?.let { current ->
+                        IconButton(
+                            onClick = {
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, current.title)
+                                    putExtra(Intent.EXTRA_TEXT, "${current.title}\n$mediaId")
+                                }
+                                context.startActivity(Intent.createChooser(shareIntent, "Share"))
+                            }
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = "Share")
+                        }
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)
                 )
@@ -238,7 +270,9 @@ fun DetailsScreen(
             else -> {
                 val item = details!!
                 val seasons = item.episodes.map { it.season }.distinct().sorted()
-                val visibleEpisodes = item.episodes.filter { it.season == selectedSeason }
+                val visibleEpisodes = item.episodes
+                    .filter { it.season == selectedSeason }
+                    .let { if (reverseEpisodes) it.reversed() else it }
 
                 LazyColumn(
                     modifier = Modifier
@@ -463,11 +497,24 @@ fun DetailsScreen(
                     if (item.episodes.isNotEmpty()) {
                         item {
                             Column(modifier = Modifier.padding(top = 12.dp)) {
-                                Text(
-                                    text = "Episodes",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Episodes (${visibleEpisodes.size})",
+                                        style = MaterialTheme.typography.titleLarge
+                                    )
+                                    IconButton(onClick = { reverseEpisodes = !reverseEpisodes }) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SwapVert,
+                                            contentDescription = "Reverse episode order"
+                                        )
+                                    }
+                                }
                                 if (seasons.size > 1) {
                                     LazyRow(
                                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
@@ -591,7 +638,36 @@ fun DetailsScreen(
                             Text("${source.quality} • ${source.format.name}")
                         },
                         trailingContent = {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                            Row {
+                                IconButton(
+                                    onClick = {
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("Stream URL", source.url))
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("Stream URL copied")
+                                        }
+                                    }
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy URL")
+                                }
+                                IconButton(
+                                    onClick = {
+                                        runCatching {
+                                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                                setDataAndType(Uri.parse(source.url), "video/*")
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                            context.startActivity(Intent.createChooser(intent, "Open in External Player"))
+                                        }.onFailure {
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("No external player app found")
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Icon(Icons.Rounded.OpenInNew, contentDescription = "External Player")
+                                }
+                            }
                         },
                         modifier = Modifier.clickable {
                             launchPlayer(details!!, pendingEpisode, sheetSources, idx)
